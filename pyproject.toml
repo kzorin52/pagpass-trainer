@@ -1,0 +1,24 @@
+[project]
+name = "pagpass-trainer"
+version = "0.1.0"
+description = "Portable streaming trainer for PagPassGPT"
+readme = "README.md"
+requires-python = ">=3.10,<3.15"
+dependencies = [
+    "numpy>=2.0,<3",
+    "safetensors>=0.6,<1",
+    "torch>=2.8,<3",
+    "transformers>=5.0,<6",
+]
+
+[project.scripts]
+pagpass-train = "pagpass_training.cli:main"
+pagpass-vocab = "pagpass_training.vocab:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pagpass_training*"]
