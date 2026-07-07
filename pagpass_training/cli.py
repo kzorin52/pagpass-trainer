@@ -79,9 +79,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compile_model", dest="compile_model", action="store_true", default=None)
     parser.add_argument("--no_compile", dest="compile_model", action="store_false")
     parser.add_argument(
+        # "default" is robust with this train/eval loop. "reduce-overhead"
+        # (CUDA graphs) can be faster but reuses static output buffers, which
+        # breaks when the model output is consumed by an external loss/backward
+        # and the same compiled module is reused for eval -> use with care.
         "--compile_mode",
         choices=["default", "reduce-overhead", "max-autotune"],
-        default="reduce-overhead",
+        default="default",
     )
     parser.add_argument("--save_total_limit", type=int, default=None)
     return parser.parse_args()

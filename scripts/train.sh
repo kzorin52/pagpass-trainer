@@ -182,7 +182,7 @@ fi
 add_enabled_flag GRADIENT_CHECKPOINTING --gradient_checkpointing
 if [ -n "${COMPILE_MODEL+x}" ]; then
   if [ "$COMPILE_MODEL" = "1" ]; then
-    extra_args+=(--compile_model --compile_mode "${COMPILE_MODE:-reduce-overhead}")
+    extra_args+=(--compile_model --compile_mode "${COMPILE_MODE:-default}")
   else
     extra_args+=(--no_compile)
   fi

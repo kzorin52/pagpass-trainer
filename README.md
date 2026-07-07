@@ -133,8 +133,11 @@ The defaults are the modern stack; every piece is flag-gated.
 For this short-sequence / large-batch regime the dominant cost is kernel-launch
 overhead, so the trainer enables the things that matter most here:
 
-- `torch.compile` (CUDA-graph capture) — **on by default on CUDA**; the biggest
-  single win. Disable with `COMPILE_MODEL=0` if a stack has compile issues.
+- `torch.compile` — **on by default on CUDA** (`COMPILE_MODE=default`, a big
+  win); disable with `COMPILE_MODEL=0` if a stack has compile issues.
+  `COMPILE_MODE=reduce-overhead` (CUDA graphs) can be faster but reuses static
+  output buffers and can error on this train/eval loop — opt in only if it works
+  for your stack.
 - SDPA attention, TF32 matmuls, `cudnn.benchmark`, fixed batch shapes
   (`drop_last`) so a single compiled graph is reused.
 - bf16 autocast, fused AdamW. (Muon runs in bf16/fp32; an fp16 request is
