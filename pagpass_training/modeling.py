@@ -24,16 +24,19 @@ def causal_lm_loss(
     label_smoothing: float,
     sample_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    shift_logits = logits[:, :-1, :].contiguous().float()
-    shift_labels = labels[:, 1:].contiguous()
+    # Upcast to fp32 for a numerically stable softmax (standard for LM loss).
+    # `.float()` already yields a fresh contiguous buffer, so the previous
+    # extra `.contiguous()` was a second, redundant copy of the logits.
+    shift_logits = logits[:, :-1, :].float()
+    shift_labels = labels[:, 1:]
     token_loss = torch.nn.functional.cross_entropy(
-        shift_logits.view(-1, shift_logits.size(-1)),
-        shift_labels.view(-1),
+        shift_logits.reshape(-1, shift_logits.size(-1)),
+        shift_labels.reshape(-1),
         ignore_index=-100,
         label_smoothing=label_smoothing,
         reduction="none",
     )
-    token_loss = token_loss.view(shift_labels.size())
+    token_loss = token_loss.view(shift_labels.shape)
     valid_tokens = shift_labels.ne(-100).float()
     if sample_weights is not None:
         weights = sample_weights.to(token_loss.device).float().view(-1, 1)
@@ -76,7 +79,19 @@ def make_scheduler(
 
 
 def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
-    return getattr(model, "_orig_mod", model)
+    # Peel any combination of torch.compile (`_orig_mod`) and
+    # DistributedDataParallel (`module`) wrappers to reach the base model.
+    inner: torch.nn.Module = model
+    for _ in range(4):
+        orig = getattr(inner, "_orig_mod", None)
+        if isinstance(orig, torch.nn.Module):
+            inner = orig
+            continue
+        if isinstance(inner, torch.nn.parallel.DistributedDataParallel):
+            inner = inner.module
+            continue
+        break
+    return inner
 
 
 def build_config(args: argparse.Namespace, tokenizer: StreamingCharTokenizer) -> GPT2Config:
@@ -113,6 +128,10 @@ def build_config(args: argparse.Namespace, tokenizer: StreamingCharTokenizer) ->
     config.scale_attn_by_inverse_layer_idx = False
     config.reorder_and_upcast_attn = False
     config.loss_type = "ForCausalLM"
+    # Use PyTorch scaled_dot_product_attention kernels instead of the Python
+    # eager path. At this sequence length attention is not the bottleneck, but
+    # SDPA still removes per-layer Python overhead and fuses the softmax.
+    config._attn_implementation = os.environ.get("ATTN_IMPLEMENTATION", "sdpa")
     return config
 
 

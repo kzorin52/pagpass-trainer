@@ -135,34 +135,39 @@ def _choose_arch(hardware: HardwareProfile, profile: str) -> Tuple[int, int, int
     return 256, 8, 4
 
 
-def _choose_workers(hardware: HardwareProfile) -> int:
-    cpu = hardware.cpu_count
+def _choose_workers(hardware: HardwareProfile, world_size: int) -> int:
+    # On a multi-GPU node the ranks share the host CPUs, so size the DataLoader
+    # worker pool against the per-rank core budget to avoid oversubscription.
+    per_rank_cpu = max(1, hardware.cpu_count // max(1, world_size))
     if not hardware.cuda_available:
-        return max(1, min(4, cpu // 2))
-    if cpu >= 96 and hardware.ram_gib >= 128:
+        return max(1, min(4, per_rank_cpu // 2))
+    if per_rank_cpu >= 96 and hardware.ram_gib >= 128:
         return 24
-    if cpu >= 48:
+    if per_rank_cpu >= 48:
         return 16
-    if cpu >= 24:
+    if per_rank_cpu >= 24:
         return 12
-    if cpu >= 12:
+    if per_rank_cpu >= 12:
         return 8
-    return max(2, cpu // 2)
+    return max(2, per_rank_cpu // 2)
 
 
-def _choose_shuffle_buffer(hardware: HardwareProfile, profile: str) -> int:
+def _choose_shuffle_buffer(hardware: HardwareProfile, profile: str, world_size: int) -> int:
     ram = hardware.ram_gib
     if ram >= 192:
-        return 524_288
-    if ram >= 96 and profile == "throughput":
-        return 524_288
-    if ram >= 64:
-        return 262_144
-    if ram >= 32:
-        return 131_072
-    if ram >= 16:
-        return 65_536
-    return 32_768
+        base = 524_288
+    elif ram >= 96 and profile == "throughput":
+        base = 524_288
+    elif ram >= 64:
+        base = 262_144
+    elif ram >= 32:
+        base = 131_072
+    elif ram >= 16:
+        base = 65_536
+    else:
+        base = 32_768
+    # Every rank holds its own shuffle buffer in host RAM; split the budget.
+    return max(8_192, base // max(1, world_size))
 
 
 def _choose_micro_batch(hardware: HardwareProfile, embed_size: int, profile: str) -> int:
@@ -204,16 +209,19 @@ def _choose_validation_rate(dataset_gib: float) -> float:
     return 0.05
 
 
-def apply_auto_tuning(args: argparse.Namespace, device: torch.device) -> HardwareProfile:
+def apply_auto_tuning(
+    args: argparse.Namespace,
+    device: torch.device,
+    world_size: int = 1,
+) -> HardwareProfile:
     hardware = detect_hardware(device)
-
-    if args.num_processer is not None and args.num_workers is None:
-        args.num_workers = args.num_processer
 
     if not args.auto_tune:
         _manual_defaults(args)
         if args.fused_adamw is None:
             args.fused_adamw = False
+        if args.compile_model is None:
+            args.compile_model = False
         return hardware
 
     dataset_gib = _dataset_gib(args.dataset_path)
@@ -233,7 +241,11 @@ def apply_auto_tuning(args: argparse.Namespace, device: torch.device) -> Hardwar
     if args.batch_size is None:
         args.batch_size = micro_batch
     if args.grad_accum_steps is None:
-        args.grad_accum_steps = max(1, math.ceil(effective_target / args.batch_size))
+        # The effective-batch target is global; every rank contributes
+        # batch_size samples per optimizer step, so divide the accumulation
+        # across the world to keep the global effective batch on target.
+        denom = max(1, args.batch_size * max(1, world_size))
+        args.grad_accum_steps = max(1, math.ceil(effective_target / denom))
 
     if args.precision is None:
         if hardware.cuda_available and hardware.bf16_supported:
@@ -243,7 +255,7 @@ def apply_auto_tuning(args: argparse.Namespace, device: torch.device) -> Hardwar
         else:
             args.precision = "fp32"
 
-    _set_if_auto(args, "num_workers", _choose_workers(hardware))
+    _set_if_auto(args, "num_workers", _choose_workers(hardware, world_size))
     _set_if_auto(args, "eval_num_workers", 0)
     _set_if_auto(args, "epoch_num", 1)
     _set_if_auto(args, "max_steps", 50_000 if hardware.cuda_available else 5_000)
@@ -265,9 +277,18 @@ def apply_auto_tuning(args: argparse.Namespace, device: torch.device) -> Hardwar
     _set_if_auto(args, "save_step", 5_000)
     _set_if_auto(args, "early_stop", 6)
     _set_if_auto(args, "validation_rate", _choose_validation_rate(dataset_gib))
-    _set_if_auto(args, "shuffle_buffer", _choose_shuffle_buffer(hardware, args.auto_profile))
+    _set_if_auto(
+        args,
+        "shuffle_buffer",
+        _choose_shuffle_buffer(hardware, args.auto_profile, world_size),
+    )
     _set_if_auto(args, "prefetch_factor", 4)
     _set_if_auto(args, "save_total_limit", 2)
+    # torch.compile (CUDA-graph capture) is the single biggest win for this
+    # short-sequence / large-batch regime, where kernel-launch overhead
+    # dominates. Default it on for CUDA; disable with --no_compile.
+    if args.compile_model is None:
+        args.compile_model = hardware.cuda_available
     return hardware
 
 
@@ -283,7 +304,7 @@ def format_hardware(hardware: HardwareProfile) -> str:
     )
 
 
-def format_tuned_args(args: argparse.Namespace) -> str:
+def format_tuned_args(args: argparse.Namespace, world_size: int = 1) -> str:
     fields = [
         "auto_profile",
         "input_size",
@@ -295,6 +316,7 @@ def format_tuned_args(args: argparse.Namespace) -> str:
         "num_workers",
         "eval_num_workers",
         "precision",
+        "compile_model",
         "learning_rate",
         "lr_scheduler",
         "warmup_steps",
@@ -312,5 +334,8 @@ def format_tuned_args(args: argparse.Namespace) -> str:
     lines = []
     for field in fields:
         lines.append("{}: {}".format(field, getattr(args, field)))
-    lines.append("effective_batch_size: {}".format(args.batch_size * args.grad_accum_steps))
+    lines.append("world_size: {}".format(world_size))
+    per_rank = args.batch_size * args.grad_accum_steps
+    lines.append("per_rank_batch_size: {}".format(per_rank))
+    lines.append("effective_batch_size: {}".format(per_rank * max(1, world_size)))
     return "\n".join(lines)

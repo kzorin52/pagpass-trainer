@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# ---------------------------------------------------------------------------
+# Multi-GPU aware training launcher.
+#
+# Detects the number of visible GPUs and, when there is more than one, launches
+# the trainer under torchrun so every GPU runs its own DDP rank. With a single
+# GPU (or CPU) it runs the trainer directly. All of the KNOB=value overrides
+# below are forwarded as CLI flags exactly as before.
+#
+# Useful overrides:
+#   NPROC=4                 force this many ranks (default: visible GPU count)
+#   DATASET_PATH=...        text ready file OR a packed *.train.bin
+#   AUTO_PROFILE=throughput|quality|balanced
+#   COMPILE_MODEL=0         disable torch.compile (on by default on CUDA)
+#   NNODES / NODE_RANK / MASTER_ADDR / MASTER_PORT   multi-node torchrun
+# ---------------------------------------------------------------------------
+
+root_dir="$(cd "$(dirname "$0")/.." && pwd)"
+train_script="$root_dir/train_streaming.py"
+
 dataset_name="${DATASET_NAME:-hashmob}"
 dataset_path="${DATASET_PATH:-./dataset/${dataset_name}-cleaned-Train-ready.txt}"
 model_path="${MODEL_PATH:-./model}"
@@ -14,24 +33,51 @@ else
   ulimit -n "$hard_nofile" 2>/dev/null || true
 fi
 
-if [ -x "${VENV_PATH:-.venv}/bin/pagpass-train" ]; then
-  run_prefix=("${VENV_PATH:-.venv}/bin")
-  vocab_cmd=("${run_prefix[0]}/pagpass-vocab")
-  train_cmd=("${run_prefix[0]}/pagpass-train")
-elif "${PYTHON_BIN:-python3}" - <<'PY' >/dev/null 2>&1
-import pagpass_training
-PY
-then
-  python_bin="${PYTHON_BIN:-python3}"
-  vocab_cmd=("$python_bin" -m pagpass_training.vocab)
-  train_cmd=("$python_bin" -m pagpass_training.cli)
-elif command -v uv >/dev/null 2>&1; then
-  vocab_cmd=(uv run pagpass-vocab)
-  train_cmd=(uv run pagpass-train)
+# Resolve a Python interpreter that can import pagpass_training.
+if [ -x "${VENV_PATH:-.venv}/bin/python" ]; then
+  py="${VENV_PATH:-.venv}/bin/python"
+elif [ -n "${PYTHON_BIN:-}" ]; then
+  py="${PYTHON_BIN}"
+elif command -v python3 >/dev/null 2>&1; then
+  py="python3"
 else
-  vocab_cmd=(python -m pagpass_training.vocab)
-  train_cmd=(python -m pagpass_training.cli)
+  py="python"
 fi
+
+# Count the GPUs this run may use.
+count_gpus() {
+  if [ -n "${NPROC:-}" ]; then
+    printf '%s' "$NPROC"
+    return
+  fi
+  if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    printf '%s' "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | grep -c '[0-9]'
+    return
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local n
+    n="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || printf '0')"
+    printf '%s' "$n"
+    return
+  fi
+  printf '0'
+}
+
+ngpu="$(count_gpus)"
+case "$ngpu" in
+  ''|*[!0-9]*) ngpu=1 ;;
+esac
+[ "$ngpu" -ge 1 ] || ngpu=1
+
+# Split host cores across ranks so the DataLoader pools do not oversubscribe.
+cores="$(nproc 2>/dev/null || printf '8')"
+omp=$(( cores / ngpu ))
+[ "$omp" -ge 1 ] || omp=1
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$omp}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+# Fail fast instead of hanging if one rank dies mid-collective.
+export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
+export NCCL_ASYNC_ERROR_HANDLING="${NCCL_ASYNC_ERROR_HANDLING:-1}"
 
 extra_args=()
 
@@ -107,17 +153,53 @@ if [ -n "${FUSED_ADAMW+x}" ]; then
   fi
 fi
 add_enabled_flag GRADIENT_CHECKPOINTING --gradient_checkpointing
-if [ "${COMPILE_MODEL:-0}" = "1" ]; then
-  extra_args+=(--compile_model --compile_mode "${COMPILE_MODE:-reduce-overhead}")
+if [ -n "${COMPILE_MODEL+x}" ]; then
+  if [ "$COMPILE_MODEL" = "1" ]; then
+    extra_args+=(--compile_model --compile_mode "${COMPILE_MODE:-reduce-overhead}")
+  else
+    extra_args+=(--no_compile)
+  fi
+elif [ -n "${COMPILE_MODE:-}" ]; then
+  extra_args+=(--compile_mode "$COMPILE_MODE")
 fi
 if [ "${SAVE_LAST_ON_EVAL:-1}" = "1" ]; then
   extra_args+=(--save_last_on_eval)
 fi
 
-"${vocab_cmd[@]}" --save_path "$vocab_path"
-"${train_cmd[@]}" \
-  --dataset_path "$dataset_path" \
-  --vocabfile_path "$vocab_path" \
-  --model_path "$model_path" \
-  --log_path "$log_path" \
+# Build the vocabulary once (single process, before any torchrun fan-out).
+if "$py" -c 'import pagpass_training' >/dev/null 2>&1; then
+  "$py" -m pagpass_training.vocab --save_path "$vocab_path"
+elif command -v uv >/dev/null 2>&1; then
+  uv run pagpass-vocab --save_path "$vocab_path"
+else
+  "$py" -m pagpass_training.vocab --save_path "$vocab_path"
+fi
+
+train_common_args=(
+  --dataset_path "$dataset_path"
+  --vocabfile_path "$vocab_path"
+  --model_path "$model_path"
+  --log_path "$log_path"
   "${extra_args[@]}"
+)
+
+if [ "$ngpu" -gt 1 ] || [ "${NNODES:-1}" -gt 1 ]; then
+  echo "Launching distributed training on ${ngpu} GPU(s) per node (torchrun)."
+  rdzv_args=(--standalone)
+  if [ "${NNODES:-1}" -gt 1 ]; then
+    rdzv_args=(
+      --nnodes "${NNODES}"
+      --node_rank "${NODE_RANK:-0}"
+      --master_addr "${MASTER_ADDR:-127.0.0.1}"
+      --master_port "${MASTER_PORT:-29500}"
+    )
+  fi
+  exec "$py" -m torch.distributed.run \
+    "${rdzv_args[@]}" \
+    --nproc_per_node="$ngpu" \
+    "$train_script" \
+    "${train_common_args[@]}"
+else
+  echo "Launching single-process training (1 GPU/CPU)."
+  exec "$py" "$train_script" "${train_common_args[@]}"
+fi

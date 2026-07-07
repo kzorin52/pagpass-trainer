@@ -22,7 +22,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--eval_num_workers", type=int, default=None)
-    parser.add_argument("--num_processer", type=int, default=None)
     parser.add_argument("--input_size", type=int, default=None)
     parser.add_argument("--embed_size", type=int, default=None)
     parser.add_argument("--layer_num", type=int, default=None)
@@ -60,7 +59,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prefetch_factor", type=int, default=None)
     parser.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default=None)
     parser.add_argument("--gradient_checkpointing", action="store_true")
-    parser.add_argument("--compile_model", action="store_true")
+    parser.add_argument("--compile_model", dest="compile_model", action="store_true", default=None)
+    parser.add_argument("--no_compile", dest="compile_model", action="store_false")
     parser.add_argument(
         "--compile_mode",
         choices=["default", "reduce-overhead", "max-autotune"],

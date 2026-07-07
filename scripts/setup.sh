@@ -28,3 +28,11 @@ if torch.cuda.is_available():
     print("gpu:", torch.cuda.get_device_name(0))
     print("bf16:", torch.cuda.is_bf16_supported())
 PY
+
+# Build the native preprocessing/tokenization tools when Rust is available.
+if [ "${BUILD_RUST:-1}" = "1" ] && command -v cargo >/dev/null 2>&1; then
+  echo "Building native Rust tools (pagpass-preprocess, pagpass-tokenize)..."
+  cargo build --release
+else
+  echo "Skipping Rust build (cargo not found or BUILD_RUST=0)."
+fi

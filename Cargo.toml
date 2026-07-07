@@ -1,0 +1,22 @@
+[package]
+name = "pagpass-trainer"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lib]
+name = "pagpass_tokenize"
+path = "src/lib.rs"
+
+# Raw passwords -> dedup / split -> packed uint8 tokens (one fused pass).
+[[bin]]
+name = "pagpass-preprocess"
+path = "src/bin/pagpass-preprocess.rs"
+
+# Existing *-ready.txt -> packed uint8 tokens (tokenize only).
+[[bin]]
+name = "pagpass-tokenize"
+path = "src/bin/pagpass-tokenize.rs"

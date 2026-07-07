@@ -1,0 +1,23 @@
+.git
+.gitignore
+.venv
+__pycache__
+**/__pycache__
+*.pyc
+dataset
+model
+log
+*.bin
+*.meta.json
+tokenizer/vocab.json
+uv.lock
+requirements.lock
+Dockerfile
+.dockerignore
+# Native tokenization tools are host-only (tokenize AOT); the training
+# image is Python-only and never builds or ships Rust.
+src
+Cargo.toml
+Cargo.lock
+target
+*.rs

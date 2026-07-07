@@ -12,3 +12,7 @@ tokenizer/*
 !tokenizer/.gitkeep
 patterns.txt
 
+
+# rust build
+/target/
+Cargo.lock

@@ -14,6 +14,7 @@ dependencies = [
 [project.scripts]
 pagpass-train = "pagpass_training.cli:main"
 pagpass-vocab = "pagpass_training.vocab:main"
+pagpass-pretokenize = "pagpass_training.pretokenize:main"
 
 [build-system]
 requires = ["setuptools>=68"]
