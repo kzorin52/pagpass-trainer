@@ -16,3 +16,4 @@ patterns.txt
 # rust build
 /target/
 Cargo.lock
+/testdata/

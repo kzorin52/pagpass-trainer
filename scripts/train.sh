@@ -109,13 +109,23 @@ if [ -n "${RESUME_FROM:-}" ]; then
 fi
 
 add_env_arg RANDOM_SEED --random_seed
+# Architecture (modern decoder-only: qwen3 default, or llama).
+add_env_arg ARCH --arch
 add_env_arg INPUT_SIZE --input_size
 add_env_arg EMBED_SIZE --embed_size
 add_env_arg LAYER_NUM --layer_num
 add_env_arg HEAD_NUM --head_num
+add_env_arg KV_HEAD_NUM --kv_head_num
+add_env_arg INTERMEDIATE_SIZE --intermediate_size
+add_env_arg ROPE_THETA --rope_theta
+add_env_arg DROPOUT --dropout
 add_env_arg BATCH_SIZE --batch_size
 add_env_arg GRAD_ACCUM_STEPS --grad_accum_steps
+# Optimizer (muon default, or adamw).
+add_env_arg OPTIMIZER --optimizer
 add_env_arg LEARNING_RATE --learning_rate
+add_env_arg MUON_LR --muon_lr
+add_env_arg MUON_MOMENTUM --muon_momentum
 add_env_arg WEIGHT_DECAY --weight_decay
 add_env_arg ADAM_BETA1 --adam_beta1
 add_env_arg ADAM_BETA2 --adam_beta2
@@ -123,9 +133,12 @@ add_env_arg ADAM_EPS --adam_eps
 add_env_arg LR_SCHEDULER --lr_scheduler
 add_env_arg WARMUP_STEPS --warmup_steps
 add_env_arg LR_DECAY_STEPS --lr_decay_steps
+add_env_arg LR_DECAY_FRAC --lr_decay_frac
 add_env_arg LR_MIN_RATIO --lr_min_ratio
 add_env_arg MAX_GRAD_NORM --max_grad_norm
 add_env_arg LABEL_SMOOTHING --label_smoothing
+add_env_arg Z_LOSS_COEF --z_loss_coef
+add_env_arg LOGIT_SOFTCAP --logit_softcap
 add_env_arg EVAL_LABEL_SMOOTHING --eval_label_smoothing
 add_env_arg NUM_WORKERS --num_workers
 add_env_arg EVAL_NUM_WORKERS --eval_num_workers
@@ -140,10 +153,24 @@ add_env_arg SHUFFLE_BUFFER --shuffle_buffer
 add_env_arg PREFETCH_FACTOR --prefetch_factor
 add_env_arg PRECISION --precision
 add_env_arg SAVE_TOTAL_LIMIT --save_total_limit
+# Task-native (guess coverage) eval hook.
+add_enabled_flag EVAL_GUESSING --eval_guessing
+add_env_arg GUESS_SAMPLES --guess_samples
+add_env_arg GUESS_BATCH_SIZE --guess_batch_size
+add_env_arg GUESS_TEMPERATURE --guess_temperature
 add_env_arg PATTERN_WEIGHT_PATH --pattern_weight_path
 add_env_arg PATTERN_WEIGHT_ALPHA --pattern_weight_alpha
 add_env_arg PATTERN_WEIGHT_MIN --pattern_weight_min
 add_env_arg PATTERN_WEIGHT_MAX --pattern_weight_max
+
+# tie_embeddings is a store_true/store_false pair (default off).
+if [ -n "${TIE_EMBEDDINGS+x}" ]; then
+  if [ "$TIE_EMBEDDINGS" = "1" ]; then
+    extra_args+=(--tie_embeddings)
+  else
+    extra_args+=(--no_tie_embeddings)
+  fi
+fi
 
 if [ -n "${FUSED_ADAMW+x}" ]; then
   if [ "$FUSED_ADAMW" = "1" ]; then

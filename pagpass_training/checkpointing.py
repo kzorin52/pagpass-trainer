@@ -34,7 +34,7 @@ def _metric_contract_changed(args: argparse.Namespace, loaded_args: Dict[str, ob
 def save_training_state(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
-    scheduler: torch.optim.lr_scheduler.LambdaLR,
+    scheduler,
     scaler,
     output_dir: str,
     step: int,
@@ -87,7 +87,7 @@ def save_training_state(
 def save_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
-    scheduler: torch.optim.lr_scheduler.LambdaLR,
+    scheduler,
     scaler,
     output_dir: str,
     step: int,
@@ -129,13 +129,17 @@ def torch_load(path: str):
 
 
 def move_optimizer_state(
-    optimizer: torch.optim.Optimizer,
+    optimizer,
     device: torch.device,
 ) -> None:
-    for state in optimizer.state.values():
-        for key, value in state.items():
-            if torch.is_tensor(value):
-                state[key] = value.to(device)
+    # CombinedOptimizer exposes a *merged copy* of state; mutate the real
+    # sub-optimizer state dicts instead so the move actually persists.
+    sub_optimizers = getattr(optimizer, "optimizers", None) or [optimizer]
+    for opt in sub_optimizers:
+        for state in opt.state.values():
+            for key, value in state.items():
+                if torch.is_tensor(value):
+                    state[key] = value.to(device)
 
 
 def infer_latest_logged_step(log_dir: str) -> int:
@@ -165,7 +169,7 @@ def infer_latest_logged_step(log_dir: str) -> int:
 def load_training_state(
     resume_from: Optional[str],
     optimizer: torch.optim.Optimizer,
-    scheduler: torch.optim.lr_scheduler.LambdaLR,
+    scheduler,
     scaler,
     args: argparse.Namespace,
     device: torch.device,

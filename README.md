@@ -1,9 +1,16 @@
 # PagPass Trainer
 
-Portable, multi-GPU streaming trainer for PagPassGPT, tuned for containerized
-GPU hosts such as Vast.ai. It auto-detects hardware, scales across every visible
-GPU with DDP, and offers a zero-Python-overhead packed data path for maximum
-throughput.
+Portable, multi-GPU streaming trainer for character-level password models, tuned
+for containerized GPU hosts such as Vast.ai. It auto-detects hardware, scales
+across every visible GPU with DDP, and offers a zero-Python-overhead packed data
+path for maximum throughput.
+
+**Architecture (fresh start):** a modern decoder-only transformer — **Qwen3** by
+default (RoPE, RMSNorm, SwiGLU, per-head QK-norm), trained with the **Muon**
+optimizer on the hidden weight matrices and a **WSD** (warmup-stable-decay) LR
+schedule. This branch does **not** support the old GPT-2 checkpoints; it is a
+clean re-architecture. See `ROADMAP.md` for the rationale and the full list of
+changes.
 
 ## Layout
 
@@ -11,7 +18,11 @@ throughput.
 pagpass_training/          Python training package
   distributed.py           torchrun / DDP setup + collectives
   autotune.py              hardware- and world-size-aware defaults
+  modeling.py              modern config/model, loss (+z-loss), LR schedule
+  optim.py                 Muon optimizer + CombinedOptimizer (Muon+AdamW)
   data.py                  streaming + memory-mapped packed datasets
+  evaluate_guessing.py     task-native guess-coverage evaluation
+  report.py                summarize a checkpoint (geometry/params/state)
   pretokenize.py           ready.txt -> packed .bin (Python fallback)
 src/                       native Rust tools (shared lib + two binaries)
   bin/pagpass-preprocess   raw -> dedup/split -> packed tokens (one pass)
@@ -20,6 +31,8 @@ scripts/setup.sh           create .venv, install deps, build Rust tools
 scripts/preprocess.sh      raw passwords -> packed .bin (fastest, native)
 scripts/pretokenize.sh     existing ready.txt -> packed .bin (native)
 scripts/train.sh           multi-GPU aware training launcher
+scripts/evaluate_guessing.sh   sample the model, measure guess coverage
+scripts/report.sh          print a checkpoint summary
 Dockerfile                 Vast.ai / CUDA container image
 dataset/                   put *-cleaned-Train-ready.txt (or *.bin) here
 model/  log/               created during training
@@ -96,6 +109,25 @@ world size to keep the global batch on target without oversubscribing CPU/RAM.
 `DRY_RUN=1` prints `per_rank_batch_size`, `world_size`, and the resulting
 `effective_batch_size`.
 
+### Architecture, optimizer & schedule
+
+The defaults are the modern stack; every piece is flag-gated.
+
+- **Model:** `ARCH=qwen3` (default) gives RoPE + RMSNorm + SwiGLU + QK-norm.
+  `ARCH=llama` is the same minus QK-norm. Size with `EMBED_SIZE`/`LAYER_NUM`/
+  `HEAD_NUM` (head_dim is kept at 64), `KV_HEAD_NUM` for GQA, `INTERMEDIATE_SIZE`
+  for the FFN width. Embeddings are untied and dropout is 0 (we are underfit).
+- **Optimizer:** `OPTIMIZER=muon` (default) runs Muon on the transformer's hidden
+  weight matrices and AdamW on embeddings / LM head / norms. `MUON_LR=0.02`
+  drives the Muon group; `LEARNING_RATE=6e-4` drives the AdamW group. Both follow
+  the same schedule. `OPTIMIZER=adamw` falls back to a single AdamW.
+- **Schedule:** `LR_SCHEDULER=wsd` (default) warms up, holds a stable high LR,
+  then decays over the final `LR_DECAY_FRAC` (0.2). `cosine` and `constant`
+  remain available. Extending a run is cheap — raise `MAX_STEPS` and the stable
+  phase just gets longer.
+- **Loss:** pure cross-entropy plus a small `Z_LOSS_COEF=1e-4` (log-partition
+  penalty for bf16 stability). `LOGIT_SOFTCAP` and `LABEL_SMOOTHING` are off.
+
 ### Speed defaults
 
 For this short-sequence / large-batch regime the dominant cost is kernel-launch
@@ -105,8 +137,40 @@ overhead, so the trainer enables the things that matter most here:
   single win. Disable with `COMPILE_MODEL=0` if a stack has compile issues.
 - SDPA attention, TF32 matmuls, `cudnn.benchmark`, fixed batch shapes
   (`drop_last`) so a single compiled graph is reused.
-- bf16 autocast (fp16 + GradScaler when bf16 is unsupported), fused AdamW.
+- bf16 autocast, fused AdamW. (Muon runs in bf16/fp32; an fp16 request is
+  auto-promoted to bf16 since Muon skips the fp16 GradScaler.)
 - `no_sync` gradient accumulation so DDP all-reduces only fire on real steps.
+
+Every log line reports true CE, z-loss, grad-norm and tokens/sec:
+
+```text
+epoch=1 step=5000 loss=2.19 ce=2.19 zloss=6.3e+01 lr=0.00056 gnorm=0.41 tok/s=1.2e+06
+```
+
+### Task-native evaluation (guess coverage)
+
+Cross-entropy is a proxy; what matters is how many held-out passwords the model
+actually recovers. Sample from a checkpoint and measure coverage:
+
+```bash
+MODEL_DIR=./model/best-step \
+VAL_BIN=./dataset/hashmob-cleaned-Train.val.bin \
+NUM_SAMPLES=10000000 sh scripts/evaluate_guessing.sh
+```
+
+It generates passwords, deduplicates, and reports coverage at 1e6 / 1e7 / 1e8
+guesses. To track it *during* training (rank-0, small budget), add
+`EVAL_GUESSING=1` (tune with `GUESS_SAMPLES`, `GUESS_BATCH_SIZE`).
+
+### Inspecting a checkpoint
+
+```bash
+MODEL_DIR=./model/best-step sh scripts/report.sh
+# add VAL_BIN=... for a quick guess-coverage probe
+```
+
+Prints geometry, parameter counts (total / non-embedding), a 6·N FLOPs/token
+estimate, and the saved training state (step, best eval, effective batch, …).
 
 ## Fast path: packed memory-mapped dataset (recommended)
 

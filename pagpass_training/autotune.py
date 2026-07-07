@@ -66,26 +66,38 @@ def _manual_defaults(args: argparse.Namespace) -> None:
     defaults = {
         "num_workers": 2,
         "eval_num_workers": 0,
+        "arch": "qwen3",
         "input_size": None,
         "embed_size": None,
         "layer_num": None,
         "head_num": None,
+        "kv_head_num": None,
+        "intermediate_size": None,
+        "rope_theta": 10_000.0,
+        "dropout": 0.0,
+        "tie_embeddings": False,
         "epoch_num": 1,
         "max_steps": 0,
         "batch_size": 512,
         "grad_accum_steps": 1,
-        "learning_rate": 5e-4,
+        "optimizer": "muon",
+        "learning_rate": 6e-4,
+        "muon_lr": 0.02,
+        "muon_momentum": 0.95,
         "weight_decay": 0.01,
         "adam_beta1": 0.9,
         "adam_beta2": 0.95,
         "adam_eps": 1e-8,
         "fused_adamw": False,
-        "lr_scheduler": "cosine",
+        "lr_scheduler": "wsd",
         "warmup_steps": 1000,
         "lr_decay_steps": 0,
+        "lr_decay_frac": 0.2,
         "lr_min_ratio": 0.1,
         "max_grad_norm": 1.0,
-        "label_smoothing": 0.01,
+        "label_smoothing": 0.0,
+        "z_loss_coef": 1e-4,
+        "logit_softcap": 0.0,
         "eval_label_smoothing": 0.0,
         "eval_step": 2000,
         "eval_batches": 100,
@@ -102,37 +114,42 @@ def _manual_defaults(args: argparse.Namespace) -> None:
 
 
 def _choose_arch(hardware: HardwareProfile, profile: str) -> Tuple[int, int, int]:
+    # Returns (hidden, layers, heads). Head counts are picked so that
+    # head_dim = hidden // heads == 64 across the board (RoPE/SDPA friendly).
     if not hardware.cuda_available:
         return 256, 6, 4
 
     mem = hardware.gpu_mem_gib
     if profile == "throughput":
-        if mem >= 20:
-            return 384, 12, 8
-        if mem >= 16:
-            return 384, 8, 8
-        return 256, 8, 4
-
-    if profile == "quality":
-        if mem >= 80:
-            return 768, 16, 12
-        if mem >= 48:
-            return 640, 14, 10
+        # Smaller/wider for max tokens/sec.
         if mem >= 20:
             return 512, 12, 8
         if mem >= 16:
-            return 384, 10, 8
-        return 256, 8, 4
+            return 384, 10, 6
+        return 320, 8, 5
 
+    if profile == "quality":
+        # Push capacity — this regime is underfit, so bigger usually wins.
+        if mem >= 80:
+            return 1024, 24, 16
+        if mem >= 48:
+            return 768, 20, 12
+        if mem >= 20:
+            return 640, 16, 10
+        if mem >= 16:
+            return 512, 12, 8
+        return 384, 8, 6
+
+    # balanced
     if mem >= 80:
-        return 640, 16, 10
+        return 896, 20, 14
     if mem >= 48:
-        return 512, 14, 8
+        return 768, 16, 12
     if mem >= 20:
-        return 384, 12, 8
+        return 512, 16, 8
     if mem >= 16:
-        return 384, 8, 8
-    return 256, 8, 4
+        return 448, 12, 7
+    return 320, 8, 5
 
 
 def _choose_workers(hardware: HardwareProfile, world_size: int) -> int:
@@ -228,12 +245,19 @@ def apply_auto_tuning(
     has_checkpoint_config = bool(
         args.resume_from and os.path.isfile(os.path.join(args.resume_from, "config.json"))
     )
+    _set_if_auto(args, "arch", "qwen3")
+    _set_if_auto(args, "rope_theta", 10_000.0)
+    _set_if_auto(args, "dropout", 0.0)
+    if args.tie_embeddings is None:
+        args.tie_embeddings = False
     if not has_checkpoint_config:
         embed_size, layer_num, head_num = _choose_arch(hardware, args.auto_profile)
         _set_if_auto(args, "input_size", 27)
         _set_if_auto(args, "embed_size", embed_size)
         _set_if_auto(args, "layer_num", layer_num)
         _set_if_auto(args, "head_num", head_num)
+        _set_if_auto(args, "kv_head_num", args.head_num)
+        # intermediate_size stays None here -> derived in build_config.
 
     effective_target = _target_effective_batch(hardware, args.auto_profile)
     assumed_embed_size = args.embed_size if args.embed_size is not None else 384
@@ -259,18 +283,26 @@ def apply_auto_tuning(
     _set_if_auto(args, "eval_num_workers", 0)
     _set_if_auto(args, "epoch_num", 1)
     _set_if_auto(args, "max_steps", 50_000 if hardware.cuda_available else 5_000)
-    _set_if_auto(args, "learning_rate", 2e-4)
+    _set_if_auto(args, "optimizer", "muon")
+    # AdamW LR here drives the embedding / LM-head / norm groups. Muon drives the
+    # hidden weight matrices at its own (larger) LR; both follow the same schedule.
+    _set_if_auto(args, "learning_rate", 6e-4)
+    _set_if_auto(args, "muon_lr", 0.02)
+    _set_if_auto(args, "muon_momentum", 0.95)
     _set_if_auto(args, "weight_decay", 0.01)
     _set_if_auto(args, "adam_beta1", 0.9)
     _set_if_auto(args, "adam_beta2", 0.95)
     _set_if_auto(args, "adam_eps", 1e-8)
     _set_if_auto(args, "fused_adamw", hardware.cuda_available)
-    _set_if_auto(args, "lr_scheduler", "cosine")
+    _set_if_auto(args, "lr_scheduler", "wsd")
     _set_if_auto(args, "lr_decay_steps", args.max_steps)
+    _set_if_auto(args, "lr_decay_frac", 0.2)
     _set_if_auto(args, "warmup_steps", max(500, min(2_000, int(args.lr_decay_steps * 0.02))))
     _set_if_auto(args, "lr_min_ratio", 0.1)
     _set_if_auto(args, "max_grad_norm", 1.0)
-    _set_if_auto(args, "label_smoothing", 0.01)
+    _set_if_auto(args, "label_smoothing", 0.0)
+    _set_if_auto(args, "z_loss_coef", 1e-4)
+    _set_if_auto(args, "logit_softcap", 0.0)
     _set_if_auto(args, "eval_label_smoothing", 0.0)
     _set_if_auto(args, "eval_step", 2_000)
     _set_if_auto(args, "eval_batches", 1_000 if dataset_gib >= 10 else 200)
@@ -307,21 +339,34 @@ def format_hardware(hardware: HardwareProfile) -> str:
 def format_tuned_args(args: argparse.Namespace, world_size: int = 1) -> str:
     fields = [
         "auto_profile",
+        "arch",
         "input_size",
         "embed_size",
         "layer_num",
         "head_num",
+        "kv_head_num",
+        "intermediate_size",
+        "rope_theta",
+        "dropout",
+        "tie_embeddings",
         "batch_size",
         "grad_accum_steps",
         "num_workers",
         "eval_num_workers",
         "precision",
         "compile_model",
+        "optimizer",
         "learning_rate",
+        "muon_lr",
+        "muon_momentum",
         "lr_scheduler",
+        "lr_decay_frac",
         "warmup_steps",
         "lr_decay_steps",
         "max_steps",
+        "label_smoothing",
+        "z_loss_coef",
+        "logit_softcap",
         "early_stop",
         "validation_rate",
         "eval_step",

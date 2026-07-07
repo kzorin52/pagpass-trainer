@@ -8,7 +8,6 @@ from typing import Any, Optional
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
-from transformers import GPT2LMHeadModel
 
 from .autotune import apply_auto_tuning, format_hardware, format_tuned_args
 from .checkpointing import load_training_state, save_checkpoint, save_training_state
@@ -23,7 +22,8 @@ from .distributed import (
 )
 from .modeling import (
     build_config,
-    causal_lm_loss,
+    build_model,
+    lm_loss,
     make_optimizer,
     make_scheduler,
     move_batch,
@@ -99,10 +99,13 @@ def evaluate(
                     input_ids=batch["input_ids"],
                     attention_mask=batch["attention_mask"],
                 )
-                loss = causal_lm_loss(
-                    outputs.logits, batch["labels"], args.eval_label_smoothing
+                _, ce, _ = lm_loss(
+                    outputs.logits,
+                    batch["labels"],
+                    label_smoothing=args.eval_label_smoothing,
+                    logit_softcap=args.logit_softcap,
                 )
-            loss_acc += loss.detach().double()
+            loss_acc += ce.double()
             total_batches += 1
             if total_batches >= args.eval_batches:
                 break
@@ -140,6 +143,9 @@ def train(args: argparse.Namespace) -> None:
 
 
 def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
+    from transformers.utils import logging as hf_logging
+
+    hf_logging.disable_progress_bar()  # quiet the per-save "Writing model shards" bars
     random.seed(args.random_seed)
     torch.manual_seed(args.random_seed)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -160,10 +166,13 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
         pattern_weights = {}
 
     config = build_config(args, tokenizer)
-    args.input_size = config.n_positions
-    args.embed_size = config.n_embd
-    args.layer_num = config.n_layer
-    args.head_num = config.n_head
+    # Sync the reported knobs to whatever the (possibly reloaded) config actually is.
+    args.input_size = config.max_position_embeddings
+    args.embed_size = config.hidden_size
+    args.layer_num = config.num_hidden_layers
+    args.head_num = config.num_attention_heads
+    args.kv_head_num = config.num_key_value_heads
+    args.intermediate_size = config.intermediate_size
 
     if dist_info.is_main:
         print("Auto tune: {} ({})".format(args.auto_tune, args.auto_profile))
@@ -174,14 +183,14 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
     if args.dry_run:
         return
 
-    if args.resume_from:
-        base_model = GPT2LMHeadModel.from_pretrained(args.resume_from, config=config).to(device)
-    else:
-        base_model = GPT2LMHeadModel(config).to(device)
-    base_model.loss_type = "ForCausalLM"
-    if args.gradient_checkpointing:
-        base_model.config.use_cache = False
-        base_model.gradient_checkpointing_enable()
+    # Muon does the Newton-Schulz step in fp32/bf16 and is validated without the
+    # fp16 GradScaler; fall back to bf16 (all target GPUs support it) if asked.
+    if args.optimizer == "muon" and args.precision == "fp16":
+        if dist_info.is_main:
+            print("Muon optimizer requires bf16/fp32; switching precision fp16 -> bf16.")
+        args.precision = "bf16"
+
+    base_model = build_model(config, args, device)
 
     # Compile the inner module first, then wrap with DDP. This keeps DDP's
     # no_sync() context (used for gradient accumulation) directly available on
@@ -225,7 +234,19 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
         print("Gradient checkpointing: {}".format(args.gradient_checkpointing))
         print("Compile model: {}".format(args.compile_model))
         print("Distributed (DDP): {}".format(dist_info.is_distributed))
-        print("Num parameters: {}".format(unwrap_model(model).num_parameters()))
+        n_params = unwrap_model(model).num_parameters()
+        # Non-embedding params drive the 6*N*tokens training-FLOP estimate.
+        n_embed = sum(
+            p.numel()
+            for name, p in unwrap_model(model).named_parameters()
+            if "embed_tokens" in name.lower() or "lm_head" in name.lower()
+        )
+        n_flops_params = max(1, n_params - n_embed)
+        eff_batch = args.batch_size * args.grad_accum_steps * max(1, dist_info.world_size)
+        print("Architecture: {}".format(args.arch))
+        print("Num parameters: {} (non-embedding: {})".format(n_params, n_flops_params))
+        print("Est. train FLOPs/token: {:.3e} (6*N_non_embed)".format(6.0 * n_flops_params))
+        print("Est. FLOPs/optimizer-step: {:.3e}".format(6.0 * n_flops_params * eff_batch * args.input_size))
         print("Input size: {}".format(args.input_size))
         print("Dataset: {} (packed: {})".format(args.dataset_path, is_packed_dataset(args.dataset_path)))
         if args.resume_from:
@@ -233,11 +254,16 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
             print("Resumed training state: {}".format(resume_state["loaded_training_state"]))
             if resume_state.get("reset_best_reason"):
                 print("Reset best eval tracking: {}".format(resume_state["reset_best_reason"]))
+        print("Optimizer: {}".format(args.optimizer))
         print("LR scheduler: {}".format(args.lr_scheduler))
-        print("Learning rate: {:.8f}".format(optimizer.param_groups[0]["lr"]))
+        print("Learning rate (adamw group): {:.8f}".format(optimizer.param_groups[0]["lr"]))
+        if args.optimizer == "muon":
+            print("Muon LR: {} (momentum {})".format(args.muon_lr, args.muon_momentum))
         print("Fused AdamW: {}".format(args.fused_adamw and device.type == "cuda"))
         print("Max grad norm: {}".format(args.max_grad_norm))
         print("Label smoothing: {}".format(args.label_smoothing))
+        print("z-loss coef: {}".format(args.z_loss_coef))
+        print("Logit softcap: {}".format(args.logit_softcap))
         print("Eval label smoothing: {}".format(args.eval_label_smoothing))
         print("Pattern weights: {}".format(len(pattern_weights)))
         print("Validation rate: {}".format(args.validation_rate))
@@ -248,11 +274,32 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
     barrier(dist_info)
     log_file = os.path.join(args.log_path, time.strftime("streaming-%Y%m%d-%H%M%S.log"))
 
+    # Optional task-native metric: load the held-out password set once, on the
+    # main rank only (generation is auxiliary and runs on rank 0).
+    guess_test = None
+    if args.eval_guessing and dist_info.is_main:
+        from .data import _packed_eval_path
+        from .evaluate_guessing import load_test_passwords
+
+        if is_packed_dataset(args.dataset_path):
+            val_bin = _packed_eval_path(args.dataset_path)
+            if os.path.isfile(val_bin):
+                guess_test = load_test_passwords(
+                    val_bin, tokenizer, args.input_size, max_rows=1_000_000
+                )
+                print("Guess-coverage test set: {} unique passwords".format(len(guess_test)))
+            else:
+                print("eval_guessing: no {} found; disabling.".format(val_bin))
+        else:
+            print("eval_guessing requires a packed .bin dataset; disabling.")
+
     global_step = int(resume_state["global_step"])  # type: ignore[call-overload]
     _best = resume_state["best_eval_loss"]
     best_eval_loss: Optional[float] = float(_best) if _best is not None else None
     bad_eval_count = int(resume_state["bad_eval_count"])  # type: ignore[call-overload]
     stop_training = False
+    t_log = time.time()
+    tokens_since_log = 0
     model.train()
 
     for epoch in range(args.epoch_num):
@@ -307,45 +354,61 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
                         input_ids=batch["input_ids"],
                         attention_mask=batch["attention_mask"],
                     )
-                    loss = (
-                        causal_lm_loss(
-                            outputs.logits,
-                            batch["labels"],
-                            args.label_smoothing,
-                            batch.get("sample_weights"),
-                        )
-                        / args.grad_accum_steps
+                    loss, ce, zloss = lm_loss(
+                        outputs.logits,
+                        batch["labels"],
+                        label_smoothing=args.label_smoothing,
+                        sample_weights=batch.get("sample_weights"),
+                        z_loss_coef=args.z_loss_coef,
+                        logit_softcap=args.logit_softcap,
                     )
+                    loss = loss / args.grad_accum_steps
 
                 if scaler.is_enabled():
                     scaler.scale(loss).backward()
                 else:
                     loss.backward()
 
+            # Keep the latest metric tensors; convert to Python floats only when
+            # we actually log, so we don't force a device sync every micro-step.
+            last_ce, last_zloss = ce, zloss
+            tokens_since_log += args.batch_size * args.input_size
+
             if is_accum_step:
                 continue
 
+            grad_norm = torch.zeros((), device=device)
             if scaler.is_enabled():
                 if args.max_grad_norm > 0:
                     scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 if args.max_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                 optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
 
             if global_step % 50 == 0:
+                now = time.time()
+                elapsed = max(now - t_log, 1e-6)
+                tokens_per_sec = tokens_since_log * max(1, dist_info.world_size) / elapsed
+                t_log = now
+                tokens_since_log = 0
                 _log(
-                    "epoch={} step={} loss={:.6f} lr={:.8f}".format(
+                    "epoch={} step={} loss={:.6f} ce={:.6f} zloss={:.3e} lr={:.8f} "
+                    "gnorm={:.3f} tok/s={:.3e}".format(
                         epoch + 1,
                         global_step,
                         float(loss.detach()) * args.grad_accum_steps,
+                        float(last_ce),
+                        float(last_zloss),
                         optimizer.param_groups[0]["lr"],
+                        float(grad_norm),
+                        tokens_per_sec,
                     ),
                     log_file,
                     dist_info,
@@ -399,6 +462,29 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
                         if args.early_stop > 0 and bad_eval_count >= args.early_stop:
                             stop_training = True
                             break
+
+                # Task-native metric (independent of the CE-based best tracking).
+                if args.eval_guessing and guess_test:
+                    from .evaluate_guessing import guess_coverage
+
+                    cov = guess_coverage(
+                        model,
+                        tokenizer,
+                        device,
+                        guess_test,
+                        num_samples=args.guess_samples,
+                        batch_size=args.guess_batch_size,
+                        input_size=args.input_size,
+                        temperature=args.guess_temperature,
+                        amp_dtype=amp_dtype if use_amp else None,
+                    )
+                    _log(
+                        "epoch={} step={} guess_cov={:.4%} unique={:.0f} valid={:.3f}".format(
+                            epoch + 1, global_step, cov["coverage"], cov["unique"], cov["valid"]
+                        ),
+                        log_file,
+                        dist_info,
+                    )
 
             if args.save_step > 0 and global_step % args.save_step == 0:
                 _save_on_main(

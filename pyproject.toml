@@ -15,6 +15,8 @@ dependencies = [
 pagpass-train = "pagpass_training.cli:main"
 pagpass-vocab = "pagpass_training.vocab:main"
 pagpass-pretokenize = "pagpass_training.pretokenize:main"
+pagpass-guess = "pagpass_training.evaluate_guessing:main"
+pagpass-report = "pagpass_training.report:main"
 
 [build-system]
 requires = ["setuptools>=68"]
