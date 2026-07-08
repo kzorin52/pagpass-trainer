@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Neural password strength meter — thin wrapper around tools/strength_meter.py.
+#
+#   MODEL_DIR=./model/best-step sh tools/strength_meter.sh hunter2 'Tr0ub4dour&3'
+#   MODEL_DIR=./model/best-step sh tools/strength_meter.sh            # interactive
+#
+# Comparing two checkpoints: give each its own CALIB_CACHE.
+#   MODEL_DIR=./model/best-step  CALIB_CACHE=calib_62k.npy  sh tools/strength_meter.sh <pw...>
+#   MODEL_DIR=./model/best-100k  CALIB_CACHE=calib_100k.npy sh tools/strength_meter.sh <pw...>
+
+root_dir="$(cd "$(dirname "$0")/.." && pwd)"
+model_dir="${MODEL_DIR:-./model/best-step}"
+vocab_path="${VOCABFILE_PATH:-./tokenizer/vocab.json}"
+
+if [ -x "${VENV_PATH:-.venv}/bin/python" ]; then
+  py="${VENV_PATH:-.venv}/bin/python"
+else
+  py="${PYTHON_BIN:-python3}"
+fi
+
+args=(--model_dir "$model_dir" --vocabfile_path "$vocab_path")
+[ -n "${DEVICE:-}" ]        && args+=(--device "$DEVICE")
+[ -n "${CALIB_SAMPLES:-}" ] && args+=(--calib_samples "$CALIB_SAMPLES")
+[ -n "${CALIB_CACHE:-}" ]   && args+=(--calib_cache "$CALIB_CACHE")
+[ -n "${CALIB_BATCH:-}" ]   && args+=(--calib_batch "$CALIB_BATCH")
+[ "${REBUILD_CALIB:-0}" = "1" ] && args+=(--rebuild_calib)
+
+exec "$py" "$root_dir/tools/strength_meter.py" "${args[@]}" "$@"

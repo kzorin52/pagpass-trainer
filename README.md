@@ -165,6 +165,19 @@ It generates passwords, deduplicates, and reports coverage at 1e6 / 1e7 / 1e8
 guesses. To track it *during* training (rank-0, small budget), add
 `EVAL_GUESSING=1` (tune with `GUESS_SAMPLES`, `GUESS_BATCH_SIZE`).
 
+### Password strength meter (`tools/`)
+
+Score how guessable a password is with a trained checkpoint — the model's own
+probability is the strength signal (bits + a Monte-Carlo guess number):
+
+```bash
+MODEL_DIR=./model/best-step CALIB_CACHE=calib.npy \
+  sh tools/strength_meter.sh 123456 hunter2 'Tr0ub4dour&3'
+```
+
+See `tools/README.md` for details (interactive mode, comparing checkpoints,
+calibration knobs, the 22-char context limit).
+
 ### Inspecting a checkpoint
 
 ```bash
