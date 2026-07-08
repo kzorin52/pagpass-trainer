@@ -52,10 +52,26 @@ MODEL_DIR=./model/best-100k   CALIB_CACHE=calib_100k.npy sh tools/strength_meter
 |---|---|---|
 | `MODEL_DIR` | `./model/best-step` | checkpoint to score with |
 | `CALIB_CACHE` | (none) | `.npy` path to cache/reuse the calibration sample |
-| `CALIB_SAMPLES` | 50000 | model samples for the guess-number estimate (0 = bits only) |
-| `CALIB_BATCH` | 4096 | generation batch size for calibration |
+| `CALIB_SAMPLES` | 50000 | samples for the guess-number estimate (0 = bits only) |
+| `CALIB_BATCH` | 4096 | batch size for calibration |
+| `CALIB_BIN` | (none) | packed `*.val.bin` to **score** for calibration instead of generating — much faster on CPU (see below) |
 | `DEVICE` | auto | `cuda` or `cpu` (use `cpu` to avoid contending with a running training job) |
+| `THREADS` | (torch default) | CPU threads for scoring |
 | `REBUILD_CALIB` | 0 | set `1` to recompute an existing cache |
+
+### Two ways to calibrate the guess number
+
+| Method | How | Speed | What it estimates |
+|---|---|---|---|
+| **Sampling** (default) | generate passwords from the model | slow on CPU (autoregressive) | the exact "guesses an attacker *using this model* needs" — the gold standard |
+| **Scoring** (`CALIB_BIN=…val.bin`) | score real passwords in one parallel forward | fast (CPU-friendly) | the same quantity, re-anchored to real-world password frequency (small bias) |
+
+Both feed the *same* estimator. The **bits are identical** either way, and — for a
+fixed checkpoint — the guess number is a monotone function of a password's
+probability, so **which passwords rank stronger is unchanged**. Only the absolute
+`10^N` scale shifts slightly. Use scoring for fast/interactive/CPU work; use
+sampling on GPU for a definitive benchmark. When comparing two checkpoints, use
+the **same** method for both.
 
 ### Notes & limitations
 

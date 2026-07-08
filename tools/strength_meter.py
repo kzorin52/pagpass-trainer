@@ -149,6 +149,34 @@ def build_calibration(model, tokenizer, device, n, batch, input_size, amp_dtype)
     return np.concatenate(logps)
 
 
+@torch.no_grad()
+def calibration_from_bin(model, bin_path, n, batch, input_size, pad_id, device, amp_dtype, seed=0):
+    """Fast calibration: score real passwords from a packed .val.bin.
+
+    Each row is already tokenized, so this is one *parallel* forward pass per
+    batch (no autoregressive loop) — far faster on CPU than sampling. The samples
+    come from the data distribution rather than the model's, a small bias that is
+    fine for a strength meter (and arguably more interpretable, since it reflects
+    the passwords people actually pick).
+    """
+
+    data = np.memmap(bin_path, dtype=np.uint8, mode="r")
+    rows = data.shape[0] // input_size
+    data = data[: rows * input_size].reshape(rows, input_size)
+    n = min(n, rows)
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(rows, size=n, replace=False) if n < rows else np.arange(rows)
+
+    logps = []
+    for i in range(0, n, batch):
+        sel = idx[i : i + batch]
+        ids = torch.from_numpy(np.asarray(data[sel])).to(torch.long).to(device)
+        logps.append(batch_logprob(model, ids, pad_id, amp_dtype).float().cpu().numpy())
+        print("  calibration (scoring): {}/{}".format(min(i + batch, n), n), end="\r", file=sys.stderr)
+    print(" " * 40, end="\r", file=sys.stderr)
+    return np.concatenate(logps)
+
+
 def guess_log10(target_lp: float, calib_lp: np.ndarray) -> tuple:
     """Estimate log10(guess number) for a password with natural-log prob target_lp.
 
@@ -248,12 +276,20 @@ def main() -> None:
     parser.add_argument("--device", default=None, help="cuda / cpu (default: auto).")
     parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="bf16")
     parser.add_argument("--calib_samples", type=int, default=50_000,
-                        help="Model samples for the guess-number estimate (0 = bits only).")
+                        help="Samples for the guess-number estimate (0 = bits only).")
     parser.add_argument("--calib_batch", type=int, default=4_096)
     parser.add_argument("--calib_cache", default=None,
                         help="Path to cache/reuse the calibration sample (.npy).")
+    parser.add_argument("--calib_bin", default=None,
+                        help="Packed *.val.bin to score for calibration instead of "
+                             "generating (much faster on CPU).")
     parser.add_argument("--rebuild_calib", action="store_true")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="torch CPU threads (default: torch's own default).")
     args = parser.parse_args()
+
+    if args.threads:
+        torch.set_num_threads(args.threads)
 
     device = torch.device(args.device) if args.device else torch.device(
         "cuda" if torch.cuda.is_available() else "cpu")
@@ -270,8 +306,17 @@ def main() -> None:
             calib_lp = np.load(args.calib_cache)
             print("Loaded calibration: {} samples from {}".format(calib_lp.size, args.calib_cache),
                   file=sys.stderr)
+        elif args.calib_bin:
+            print("Building calibration by scoring {} rows from {} ...".format(
+                args.calib_samples, args.calib_bin), file=sys.stderr)
+            calib_lp = calibration_from_bin(
+                model, args.calib_bin, args.calib_samples, args.calib_batch,
+                args.input_size, tokenizer.pad_token_id, device, amp_dtype)
+            if args.calib_cache:
+                np.save(args.calib_cache, calib_lp)
+                print("Saved calibration to {}".format(args.calib_cache), file=sys.stderr)
         else:
-            print("Building calibration ({} samples) from {} ...".format(
+            print("Building calibration ({} samples) by sampling from {} ...".format(
                 args.calib_samples, args.model_dir), file=sys.stderr)
             calib_lp = build_calibration(
                 model, tokenizer, device, args.calib_samples,

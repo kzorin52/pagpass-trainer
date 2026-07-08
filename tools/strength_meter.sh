@@ -25,6 +25,8 @@ args=(--model_dir "$model_dir" --vocabfile_path "$vocab_path")
 [ -n "${CALIB_SAMPLES:-}" ] && args+=(--calib_samples "$CALIB_SAMPLES")
 [ -n "${CALIB_CACHE:-}" ]   && args+=(--calib_cache "$CALIB_CACHE")
 [ -n "${CALIB_BATCH:-}" ]   && args+=(--calib_batch "$CALIB_BATCH")
+[ -n "${CALIB_BIN:-}" ]     && args+=(--calib_bin "$CALIB_BIN")
+[ -n "${THREADS:-}" ]       && args+=(--threads "$THREADS")
 [ "${REBUILD_CALIB:-0}" = "1" ] && args+=(--rebuild_calib)
 
 exec "$py" "$root_dir/tools/strength_meter.py" "${args[@]}" "$@"
