@@ -111,6 +111,12 @@ def brute_size(types: List[str]) -> int:
     return total
 
 
+def pattern_length(pattern: str) -> int:
+    """Character length a pattern expands to (sum of its run lengths)."""
+
+    return sum(int(tok[1:]) for tok in pattern.split() if tok[1:].isdigit())
+
+
 # --------------------------------------------------------------------------- #
 # Per-position class mask for leaf sampling
 # --------------------------------------------------------------------------- #
@@ -172,16 +178,22 @@ class DcGenerator:
         return logits[0, -1, :].float()
 
     @torch.no_grad()
-    def _directly_gen(self, node: List[int], remaining_types: List[str], gen_num: int) -> Set[str]:
-        """Free-sample ``gen_num`` completions of ``node`` (class-masked, deduped)."""
+    def _directly_gen(self, node: List[int], remaining_types: List[str], gen_num: int,
+                      char_start: int) -> Set[str]:
+        """Free-sample ``gen_num`` completions of ``node`` (class-masked, deduped).
+
+        ``node`` may already contain characters fixed by earlier splits; the whole
+        password is the char span from ``char_start`` (just after ``SEP``) to the
+        end, i.e. the already-fixed prefix chars *plus* the freshly sampled ones.
+        """
 
         n_new = len(remaining_types)
-        plen = len(node)
+        node_len = len(node)
         if n_new == 0:
-            return {self._decode_chars(node, plen)}
+            return {self._decode_chars(node, char_start)}
         start = torch.tensor(node, dtype=torch.long, device=self.device)
         start = start.unsqueeze(0).expand(gen_num, -1).contiguous()
-        proc = LogitsProcessorList([_ClassMaskProcessor(plen, remaining_types, self.class_mask)])
+        proc = LogitsProcessorList([_ClassMaskProcessor(node_len, remaining_types, self.class_mask)])
         with self._autocast():
             out = self.model.generate(
                 input_ids=start,
@@ -193,7 +205,7 @@ class DcGenerator:
                 logits_processor=proc,
                 pad_token_id=self.tokenizer.pad_token_id,
             )
-        gen = out[:, plen : plen + n_new].tolist()
+        gen = out[:, char_start : node_len + n_new].tolist()
         return {"".join(self.char_decode[t] for t in row) for row in gen}
 
     @torch.no_grad()
@@ -225,7 +237,7 @@ class DcGenerator:
                 continue
 
             if gnum <= self.batch_size:  # small subtree -> just sample it
-                pws = self._directly_gen(node, types[depth:], gnum)
+                pws = self._directly_gen(node, types[depth:], gnum, plen)
                 results |= pws
                 carry = gnum - len(pws)
                 continue
@@ -333,16 +345,19 @@ def _amp_dtype(precision: str):
 # --------------------------------------------------------------------------- #
 
 def run_tasks(gen: DcGenerator, tasks: List[Tuple[str, int]],
-              test: Optional[Set[str]], out_file, tag: str = "") -> Tuple[int, int]:
+              test: Optional[Set[str]], out_file, tag: str = "",
+              max_bytes: int = 0) -> Tuple[int, int]:
     """Generate all ``tasks``; return (unique_guesses, hits).
 
     Writes passwords to ``out_file`` if given; counts hits against ``test`` if
     given. Because patterns partition the password space, unique guesses is just
-    the sum over patterns and hits never double-count across patterns.
+    the sum over patterns and hits never double-count across patterns. Stops early
+    once ``max_bytes`` have been written (0 = no cap).
     """
 
     unique = 0
     hits = 0
+    written = 0
     n_tasks = len(tasks)
     for i, (pattern, budget) in enumerate(tasks):
         pws = gen.generate_pattern(pattern, budget)
@@ -350,10 +365,16 @@ def run_tasks(gen: DcGenerator, tasks: List[Tuple[str, int]],
         if test is not None:
             hits += sum(1 for pw in pws if pw in test)
         if out_file is not None:
-            out_file.write("".join(pw + "\n" for pw in pws))
+            chunk = "".join(pw + "\n" for pw in pws)  # vocab is ASCII -> len == bytes
+            out_file.write(chunk)
+            written += len(chunk)
         if (i + 1) % 50 == 0 or i + 1 == n_tasks:
-            print("  {}patterns {}/{}  unique={:,}  hits={:,}".format(
-                tag, i + 1, n_tasks, unique, hits), end="\r", file=sys.stderr)
+            print("  {}patterns {}/{}  unique={:,}  hits={:,}  {:.1f} GB".format(
+                tag, i + 1, n_tasks, unique, hits, written / 1e9), end="\r", file=sys.stderr)
+        if max_bytes and written >= max_bytes:
+            print("  {}reached size cap ({:.1f} GB) at pattern {}/{}          ".format(
+                tag, written / 1e9, i + 1, n_tasks), file=sys.stderr)
+            break
     print(" " * 72, end="\r", file=sys.stderr)
     return unique, hits
 
@@ -377,8 +398,10 @@ def _worker(rank, world, arg_vars, tasks_all, out_dir):
     if args.output:
         out_file = open(os.path.join(out_dir, "guesses_{}.txt".format(rank)), "w",
                         encoding="utf-8", errors="ignore")
+    my_max_bytes = args.max_bytes // world if args.max_bytes > 0 else 0
     try:
-        unique, hits = run_tasks(gen, my_tasks, test, out_file, tag="[gpu{}] ".format(rank))
+        unique, hits = run_tasks(gen, my_tasks, test, out_file, tag="[gpu{}] ".format(rank),
+                                 max_bytes=my_max_bytes)
     finally:
         if out_file is not None:
             out_file.close()
@@ -406,6 +429,10 @@ def main() -> None:
     parser.add_argument("--gpus", type=int, default=0, help="GPUs to use (0 = all visible; 1 = single).")
     parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="bf16")
     parser.add_argument("--max_patterns", type=int, default=0, help="Cap patterns (0 = all); for quick tests.")
+    parser.add_argument("--min_length", type=int, default=0, help="Keep only patterns >= this length (inclusive).")
+    parser.add_argument("--max_length", type=int, default=0, help="Keep only patterns <= this length (0 = no cap).")
+    parser.add_argument("--max_bytes", type=int, default=0,
+                        help="Stop writing once the guess list reaches this many bytes (0 = no cap).")
     parser.add_argument("--output", default=None, help="Directory to write the guess list into.")
     parser.add_argument("--eval_val_bin", default=None, help="Packed *.val.bin: report hit rate instead of/along with writing.")
     parser.add_argument("--test_max_rows", type=int, default=None)
@@ -415,6 +442,12 @@ def main() -> None:
         sys.exit("error: this tool requires a CUDA GPU.")
 
     patterns = load_patterns(args.pattern_path)
+    if args.min_length or args.max_length:
+        hi = args.max_length if args.max_length > 0 else 10 ** 9
+        patterns = [(p, r) for p, r in patterns if args.min_length <= pattern_length(p) <= hi]
+        print("Length filter [{}, {}]: {} patterns remain.".format(
+            args.min_length, "inf" if args.max_length == 0 else args.max_length, len(patterns)),
+            file=sys.stderr)
     if args.max_patterns > 0:
         patterns = patterns[: args.max_patterns]
     tasks = allocate(patterns, args.num_guesses, args.threshold)

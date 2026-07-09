@@ -184,7 +184,17 @@ NUM_GUESSES=100000000 sh scripts/generate.sh
 
 # Or dump a guess list:
 MODEL_DIR=./model/best-step NUM_GUESSES=100000000 OUTPUT=./guesses sh scripts/generate.sh
+
+# Build a length-filtered wordlist of a target size (e.g. ~15 GB, 8+ chars):
+MODEL_DIR=./model/best-step OUTPUT=./wordlist \
+MIN_LENGTH=8 NUM_GUESSES=2000000000 MAX_BYTES=15000000000 sh scripts/generate.sh
 ```
+
+`MIN_LENGTH`/`MAX_LENGTH` keep only patterns of that character length (filtered up
+front, so nothing short is generated); `MAX_BYTES` stops each GPU once its share of
+the target size is written. The output `dcgen_guesses.txt` is already unique (no
+`sort -u` needed) and — because patterns are processed most-frequent first — the
+most probable passwords land at the top.
 
 Fans out across all visible GPUs; leaf-sampling batch auto-tunes to VRAM. Because
 a password's pattern is a deterministic function of the password, different
