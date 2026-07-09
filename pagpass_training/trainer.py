@@ -30,6 +30,7 @@ from .modeling import (
     set_scheduler_position,
     unwrap_model,
 )
+from .progress import eta_seconds, fmt_count, fmt_duration
 from .tokenizer import StreamingCharTokenizer
 
 
@@ -300,6 +301,12 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
     stop_training = False
     t_log = time.time()
     tokens_since_log = 0
+    # ETA anchors: wall clock and step at the start of *this* run (post-resume),
+    # and the step count we're heading for (max_steps, else the decay horizon).
+    t_start = time.time()
+    start_step = global_step
+    target_steps = args.max_steps if args.max_steps and args.max_steps > 0 else (
+        args.lr_decay_steps if args.lr_decay_steps and args.lr_decay_steps > 0 else 0)
     model.train()
 
     for epoch in range(args.epoch_num):
@@ -398,17 +405,30 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
                 tokens_per_sec = tokens_since_log * max(1, dist_info.world_size) / elapsed
                 t_log = now
                 tokens_since_log = 0
+                # Progress + ETA against the target step count (blank when open-ended).
+                if target_steps > 0:
+                    pct = 100.0 * global_step / target_steps
+                    eta = eta_seconds(now - t_start, global_step - start_step,
+                                      target_steps - start_step)
+                    progress = "step {:,}/{:,} {:4.1f}% · ".format(global_step, target_steps, pct)
+                    tail = " · {} elapsed · ETA {}".format(
+                        fmt_duration(now - t_start),
+                        fmt_duration(eta) if eta is not None else "--")
+                else:
+                    progress = "step {:,} · ".format(global_step)
+                    tail = " · {} elapsed".format(fmt_duration(now - t_start))
                 _log(
-                    "epoch={} step={} loss={:.6f} ce={:.6f} zloss={:.3e} lr={:.8f} "
-                    "gnorm={:.3f} tok/s={:.3e}".format(
+                    "{}ep {} · loss {:.4f} (ce {:.4f}, z {:.2e}) · lr {:.2e} · "
+                    "gnorm {:.2f} · {} tok/s{}".format(
+                        progress,
                         epoch + 1,
-                        global_step,
                         float(loss.detach()) * args.grad_accum_steps,
                         float(last_ce),
                         float(last_zloss),
                         optimizer.param_groups[0]["lr"],
                         float(grad_norm),
-                        tokens_per_sec,
+                        fmt_count(tokens_per_sec),
+                        tail,
                     ),
                     log_file,
                     dist_info,
@@ -434,8 +454,12 @@ def _train(args: argparse.Namespace, dist_info: DistInfo) -> None:
                     model, args.dataset_path, tokenizer, args, device, dist_info, amp_dtype, use_amp
                 )
                 if eval_loss is not None:
+                    is_best = best_eval_loss is None or eval_loss < best_eval_loss
                     _log(
-                        "epoch={} step={} eval_loss={:.6f}".format(epoch + 1, global_step, eval_loss),
+                        "  eval @ step {:,} · eval_loss {:.4f} · best {:.4f}{}".format(
+                            global_step, eval_loss,
+                            eval_loss if is_best else best_eval_loss,
+                            "  ← new best" if is_best else ""),
                         log_file,
                         dist_info,
                     )

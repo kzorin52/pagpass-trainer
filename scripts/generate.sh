@@ -28,6 +28,8 @@ args=(--model_dir "${MODEL_DIR:-./model/best-step}"
 
 [ -n "${THRESHOLD:-}" ]     && args+=(--threshold "$THRESHOLD")
 [ -n "${BATCH_SIZE:-}" ]    && args+=(--batch_size "$BATCH_SIZE")
+[ -n "${MAX_FRONTIER:-}" ]  && args+=(--max_frontier "$MAX_FRONTIER")
+[ -n "${COMPILE:-}" ]       && args+=(--compile)
 [ -n "${TEMPERATURE:-}" ]   && args+=(--temperature "$TEMPERATURE")
 [ -n "${GPUS:-}" ]          && args+=(--gpus "$GPUS")
 [ -n "${PRECISION:-}" ]     && args+=(--precision "$PRECISION")

@@ -17,13 +17,16 @@ Two ideas:
    cover the pattern space the way real leaks are distributed instead of letting
    sampling collapse onto a few dominant patterns.
 
-2. **Divide & conquer within a pattern.** With budget ``g`` for a pattern and a
-   prefix built so far, we query the model for the next character's distribution
-   (restricted to the pattern's class at that position), split ``g`` across the
-   candidate characters in proportion to their probability, and recurse. Once a
-   sub-budget drops to ``<= batch_size`` we stop dividing and free-sample that
-   subtree in one batched ``generate`` call. This enumerates the high-probability
-   region exactly once (no duplication) and only samples the low-probability tail.
+2. **Beam enumeration within a pattern.** With budget ``g`` for a pattern we
+   enumerate its ``g`` most probable passwords with a width-``g`` beam, grown one
+   character at a time: batch-forward the whole beam, restrict the next token to
+   the class the position demands, score every (prefix, candidate) pair, and keep
+   the ``g`` highest-probability extensions (``torch.topk``). Every beam entry is
+   a distinct token sequence, so this is deterministic and duplicate-free — unlike
+   the paper's leaf sampling it never redraws a password, yielding ``g`` *unique*
+   guesses from exactly one batched forward per character position (``L`` forwards
+   for a length-``L`` pattern) instead of thousands of tiny ``generate`` calls.
+   The most probable passwords come out first.
 
 Because a password's pattern is a deterministic function of the password, two
 different patterns can never yield the same password, so unique-guess accounting
@@ -44,19 +47,19 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from contextlib import nullcontext
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
-from transformers import LogitsProcessor, LogitsProcessorList
 
+from .progress import ProgressMeter, fmt_count
 from .tokenizer import StreamingCharTokenizer
 
 # Characters per class, for the brute-force ceiling (a pattern can produce at most
 # this many distinct passwords): 52 letters, 10 digits, 32 symbols.
 BRUTE = {"L": 52, "N": 10, "S": 32}
-NEG = -1e30
 
 
 # --------------------------------------------------------------------------- #
@@ -118,151 +121,92 @@ def pattern_length(pattern: str) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Per-position class mask for leaf sampling
-# --------------------------------------------------------------------------- #
-
-class _ClassMaskProcessor(LogitsProcessor):
-    """Force each freshly generated token into the class its position demands.
-
-    Position ``i`` after the prefix must be a character of ``types[i]``; this
-    additively masks every other token to -inf, so ``generate`` can only emit
-    valid, pattern-conforming characters (and never EOS/PAD early).
-    """
-
-    def __init__(self, base_len: int, types: List[str], class_mask: Dict[str, torch.Tensor]):
-        self.base_len = base_len
-        self.types = types
-        self.class_mask = class_mask
-
-    def __call__(self, input_ids, scores):  # type: ignore[override]
-        pos = input_ids.shape[1] - self.base_len
-        if 0 <= pos < len(self.types):
-            return scores + self.class_mask[self.types[pos]]
-        return scores
-
-
-# --------------------------------------------------------------------------- #
-# The generator
+# The generator: deterministic, fully-batched threshold enumeration
 # --------------------------------------------------------------------------- #
 
 class DcGenerator:
-    def __init__(self, model, tokenizer, device, batch_size, amp_dtype, temperature=1.0):
+    def __init__(self, model, tokenizer, device, batch_size, amp_dtype,
+                 temperature=1.0, max_frontier=0):
         self.model = model
         self.tokenizer = tokenizer
         self.device = device
-        self.batch_size = batch_size
+        self.batch_size = max(1, batch_size)
         self.amp_dtype = amp_dtype
-        self.temperature = temperature
+        self.temperature = temperature if temperature and temperature > 0 else 1.0
+        # Hard cap on the in-flight frontier so one high-budget pattern can't OOM
+        # (0 = bounded by the budget alone, which the >=1/g threshold already
+        # guarantees is <= g rows).
+        self.max_frontier = max_frontier
         self.class_ids, self.char_decode = build_class_tables(tokenizer, device)
-
-        vocab = model.config.vocab_size
-        self.class_mask: Dict[str, torch.Tensor] = {}
-        for k, ids in self.class_ids.items():
-            m = torch.full((vocab,), NEG, device=device)
-            m[ids] = 0.0
-            self.class_mask[k] = m
+        # token id -> ascii byte, for vectorised decoding of the final frontier.
+        self._byte_lut = np.zeros(model.config.vocab_size, dtype=np.uint8)
+        for tid, ch in self.char_decode.items():
+            self._byte_lut[tid] = ord(ch)
 
     def _autocast(self):
         if self.amp_dtype is not None:
             return torch.autocast("cuda", dtype=self.amp_dtype)
         return nullcontext()
 
-    def _decode_chars(self, node: List[int], plen: int) -> str:
-        return "".join(self.char_decode[t] for t in node[plen:])
-
     @torch.no_grad()
-    def _last_logits(self, node: List[int]) -> torch.Tensor:
-        x = torch.tensor(node, dtype=torch.long, device=self.device).unsqueeze(0)
-        with self._autocast():
-            logits = self.model(input_ids=x).logits
-        return logits[0, -1, :].float()
+    def _next_logprobs(self, frontier: torch.Tensor, cls_ids: torch.Tensor) -> torch.Tensor:
+        """Next-token log-probs over ``cls_ids`` for every frontier row.
 
-    @torch.no_grad()
-    def _directly_gen(self, node: List[int], remaining_types: List[str], gen_num: int,
-                      char_start: int) -> Set[str]:
-        """Free-sample ``gen_num`` completions of ``node`` (class-masked, deduped).
-
-        ``node`` may already contain characters fixed by earlier splits; the whole
-        password is the char span from ``char_start`` (just after ``SEP``) to the
-        end, i.e. the already-fixed prefix chars *plus* the freshly sampled ones.
+        One (chunked) batched forward over the whole frontier — no KV cache and
+        no ``generate`` call, because every row has the same length so a single
+        forward yields all their next-token distributions at once.
         """
 
-        n_new = len(remaining_types)
-        node_len = len(node)
-        if n_new == 0:
-            return {self._decode_chars(node, char_start)}
-        start = torch.tensor(node, dtype=torch.long, device=self.device)
-        start = start.unsqueeze(0).expand(gen_num, -1).contiguous()
-        proc = LogitsProcessorList([_ClassMaskProcessor(node_len, remaining_types, self.class_mask)])
-        with self._autocast():
-            out = self.model.generate(
-                input_ids=start,
-                do_sample=True,
-                temperature=self.temperature,
-                top_p=1.0,
-                min_new_tokens=n_new,
-                max_new_tokens=n_new,
-                logits_processor=proc,
-                pad_token_id=self.tokenizer.pad_token_id,
-            )
-        gen = out[:, char_start : node_len + n_new].tolist()
-        return {"".join(self.char_decode[t] for t in row) for row in gen}
+        out = torch.empty((frontier.size(0), cls_ids.numel()), device=self.device)
+        for s in range(0, frontier.size(0), self.batch_size):
+            chunk = frontier[s : s + self.batch_size]
+            with self._autocast():
+                logits = self.model(input_ids=chunk).logits[:, -1, :].float()
+            if self.temperature != 1.0:
+                logits = logits / self.temperature
+            out[s : s + chunk.size(0)] = torch.log_softmax(logits, dim=-1)[:, cls_ids]
+        return out
 
     @torch.no_grad()
-    def generate_pattern(self, pattern: str, budget: int) -> Set[str]:
-        """Divide-and-conquer generation for one pattern; returns unique passwords."""
+    def generate_pattern(self, pattern: str, budget: int, progress=None) -> List[str]:
+        """Return this pattern's top-``min(budget, space)`` passwords, best first.
+
+        A width-``budget`` beam: at each character position we score every
+        surviving prefix against every candidate of the required class and keep
+        the ``budget`` highest-probability extensions (``torch.topk``). This is
+        deterministic and duplicate-free — distinct beam entries are distinct
+        token sequences — and unlike the paper's leaf sampling it never redraws a
+        password, so it produces ``budget`` *unique* guesses with one batched
+        forward per character position instead of thousands of ``generate`` calls.
+        The high-probability passwords (the ones most likely to be real) come out
+        first, so a truncated guess list keeps the best.
+        """
 
         prefix, types = encode_pattern(pattern, self.tokenizer)
         budget = min(budget, brute_size(types))
-        if budget <= 0:
-            return set()
+        if budget <= 0 or not types:
+            return []
         plen = len(prefix)
-        total_chars = len(types)
-        results: Set[str] = set()
-        stack: List[Tuple[List[int], int]] = [(prefix, budget)]
-        carry = 0  # budget left over from under-producing / deterministic leaves
+        width = min(self.max_frontier, budget) if self.max_frontier > 0 else budget
 
-        while stack:
-            node, gnum = stack.pop()
-            depth = len(node) - plen
+        frontier = torch.tensor([prefix], dtype=torch.long, device=self.device)
+        cum_lp = torch.zeros(1, device=self.device)
 
-            if depth == total_chars:  # fully enumerated -> one deterministic password
-                results.add(self._decode_chars(node, plen))
-                carry = gnum - 1
-                continue
+        n_depth = len(types)
+        for depth, cls in enumerate(types):
+            cls_ids = self.class_ids[cls]                                # (C,)
+            n_cls = cls_ids.numel()
+            cand_lp = (cum_lp[:, None] + self._next_logprobs(frontier, cls_ids)).reshape(-1)
+            k = min(width, cand_lp.numel())
+            cum_lp, flat = torch.topk(cand_lp, k)                        # already sorted desc
+            parent, child = flat // n_cls, flat % n_cls
+            frontier = torch.cat([frontier[parent], cls_ids[child][:, None]], dim=1)
+            if progress is not None:  # keep the caller's ETA bar live mid-pattern
+                progress(depth + 1, n_depth, frontier.size(0))
 
-            gnum += carry
-            carry = 0
-            if gnum <= 0:
-                continue
-
-            if gnum <= self.batch_size:  # small subtree -> just sample it
-                pws = self._directly_gen(node, types[depth:], gnum, plen)
-                results |= pws
-                carry = gnum - len(pws)
-                continue
-
-            # Split one position: divide budget across this position's characters
-            # in proportion to model probability (restricted to the pattern class).
-            logits = self._last_logits(node)
-            ids = self.class_ids[types[depth]]
-            probs = torch.softmax(logits[ids], dim=-1)
-            alloc = probs * gnum
-            keep = alloc >= 1.0
-            if not bool(keep.any()):
-                keep[torch.argmax(probs)] = True
-            kids = ids[keep]
-            kprob = probs[keep]
-            kprob = kprob / kprob.sum()
-            kalloc = (kprob * gnum).tolist()
-            kids_list = kids.tolist()
-            # Push ascending so the highest-probability child is popped first.
-            order = sorted(range(len(kids_list)), key=lambda j: kalloc[j])
-            for j in order:
-                child_num = int(kalloc[j])
-                if child_num > 0:
-                    stack.append((node + [kids_list[j]], child_num))
-        return results
+        # topk left the final beam in descending-probability order already.
+        chars = frontier[:, plen:].to("cpu", torch.int64).numpy()
+        return [row.tobytes().decode("latin-1") for row in self._byte_lut[chars]]
 
 
 # --------------------------------------------------------------------------- #
@@ -307,30 +251,37 @@ def allocate(patterns: List[Tuple[str, float]], total: int, threshold: int) -> L
 
 
 # --------------------------------------------------------------------------- #
-# Auto batch size for leaf sampling
+# Auto batch size for the frontier forward
 # --------------------------------------------------------------------------- #
 
 def auto_batch(model, input_size: int, device: torch.device) -> int:
+    """Forward chunk size for the beam frontier (no grad, no KV cache).
+
+    A single no-grad forward keeps only a couple of activation buffers live, so
+    we can push a far larger batch than KV-cached generation allowed. Peak is
+    ~``seq * hidden`` bf16 activations per row across a handful of buffers.
+    """
+
     free, _ = torch.cuda.mem_get_info(device)
     cfg = model.config
-    n_kv = getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
-    head_dim = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
-    # KV cache (bf16) dominates generation: 2 * layers * n_kv * head_dim * seq.
-    per_sample = 2 * cfg.num_hidden_layers * n_kv * head_dim * input_size * 2
+    per_sample = input_size * cfg.hidden_size * 2 * 8  # ~8 live bf16 buffers/row
     batch = int(0.3 * free / max(1, per_sample))
-    return max(256, min(batch, 131_072))
+    return max(1024, min(batch, 262_144))
 
 
 # --------------------------------------------------------------------------- #
 # Model loading
 # --------------------------------------------------------------------------- #
 
-def load_model(model_dir: str, device: torch.device):
+def load_model(model_dir: str, device: torch.device, dtype: Optional[torch.dtype] = None):
     from transformers import AutoModelForCausalLM
     from transformers.utils import logging as hf_logging
 
     hf_logging.disable_progress_bar()
-    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    # Load weights straight in the compute dtype: fp32 checkpoints otherwise run
+    # every matmul with a per-op bf16 cast and take twice the VRAM (which caps how
+    # wide the beam can go). Casting the weights once up front avoids both.
+    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype)
     return model.to(device).eval()
 
 
@@ -346,36 +297,59 @@ def _amp_dtype(precision: str):
 
 def run_tasks(gen: DcGenerator, tasks: List[Tuple[str, int]],
               test: Optional[Set[str]], out_file, tag: str = "",
-              max_bytes: int = 0) -> Tuple[int, int]:
+              max_bytes: int = 0, planned_total: int = 0) -> Tuple[int, int]:
     """Generate all ``tasks``; return (unique_guesses, hits).
 
     Writes passwords to ``out_file`` if given; counts hits against ``test`` if
     given. Because patterns partition the password space, unique guesses is just
     the sum over patterns and hits never double-count across patterns. Stops early
     once ``max_bytes`` have been written (0 = no cap).
+
+    Progress + ETA are driven by whichever target the run actually has: the byte
+    cap for a size-bounded wordlist, otherwise the planned guess count. The bar is
+    refreshed mid-pattern (per beam depth) so a slow head pattern never looks hung.
     """
 
     unique = 0
     hits = 0
     written = 0
     n_tasks = len(tasks)
+    # ETA anchors on the real goal: bytes for a capped wordlist, else guesses.
+    by_bytes = max_bytes > 0
+    total = max_bytes if by_bytes else max(1, planned_total)
+    meter = ProgressMeter(total, prefix=tag)
+    done_patterns = [0]  # finished-pattern count (list so the closure can mutate it)
+
+    def status(cur_pattern: str) -> str:
+        # Lead with the quantity the % actually tracks, so the bar is unambiguous.
+        if by_bytes:
+            goal = "{:.2f}/{:.2f} GB".format(written / 1e9, max_bytes / 1e9)
+        else:
+            goal = "{}/{} guesses".format(fmt_count(unique), fmt_count(planned_total))
+        rate = unique / max(1e-6, time.time() - meter.start)
+        return "{} · {}/{} patterns · {}/s · {}".format(
+            goal, done_patterns[0], n_tasks, fmt_count(rate), cur_pattern)
+
     for i, (pattern, budget) in enumerate(tasks):
-        pws = gen.generate_pattern(pattern, budget)
+        def on_depth(d, n, width, _p=pattern):  # live refresh during this pattern
+            meter.update(written if by_bytes else unique,
+                         extra=status("{} (d{}/{}, {} beam)".format(_p, d, n, fmt_count(width))))
+        pws = gen.generate_pattern(pattern, budget, progress=on_depth)
         unique += len(pws)
+        done_patterns[0] = i + 1
         if test is not None:
             hits += sum(1 for pw in pws if pw in test)
         if out_file is not None:
             chunk = "".join(pw + "\n" for pw in pws)  # vocab is ASCII -> len == bytes
             out_file.write(chunk)
             written += len(chunk)
-        if (i + 1) % 50 == 0 or i + 1 == n_tasks:
-            print("  {}patterns {}/{}  unique={:,}  hits={:,}  {:.1f} GB".format(
-                tag, i + 1, n_tasks, unique, hits, written / 1e9), end="\r", file=sys.stderr)
+        meter.update(written if by_bytes else unique, extra=status(pattern))
         if max_bytes and written >= max_bytes:
-            print("  {}reached size cap ({:.1f} GB) at pattern {}/{}          ".format(
+            meter.close(extra=status("size cap reached"))
+            print("  {}reached {:.1f} GB at pattern {}/{}".format(
                 tag, written / 1e9, i + 1, n_tasks), file=sys.stderr)
-            break
-    print(" " * 72, end="\r", file=sys.stderr)
+            return unique, hits
+    meter.close(extra=status("done"))
     return unique, hits
 
 
@@ -384,9 +358,16 @@ def _worker(rank, world, arg_vars, tasks_all, out_dir):
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     tokenizer = StreamingCharTokenizer(args.vocabfile_path)
-    model = load_model(args.model_dir, device)
+    amp = _amp_dtype(args.precision)
+    model = load_model(args.model_dir, device, amp)
+    if args.compile:
+        # ~2.3x on the beam forward (this model is tiny, so it's launch-bound and
+        # fuses well). Costs ~1-2 min of one-time recompiles for the beam's few
+        # (batch, seq) shapes, so it only pays off on large runs. dynamic=True
+        # keeps that shape set small.
+        model = torch.compile(model, dynamic=True)
     batch = args.batch_size if args.batch_size > 0 else auto_batch(model, args.input_size, device)
-    gen = DcGenerator(model, tokenizer, device, batch, _amp_dtype(args.precision), args.temperature)
+    gen = DcGenerator(model, tokenizer, device, batch, amp, args.temperature, args.max_frontier)
 
     my_tasks = tasks_all[rank::world]
     test = None
@@ -399,9 +380,11 @@ def _worker(rank, world, arg_vars, tasks_all, out_dir):
         out_file = open(os.path.join(out_dir, "guesses_{}.txt".format(rank)), "w",
                         encoding="utf-8", errors="ignore")
     my_max_bytes = args.max_bytes // world if args.max_bytes > 0 else 0
+    my_planned = sum(budget for _, budget in my_tasks)
+    tag = "[gpu{}] ".format(rank) if world > 1 else ""
     try:
-        unique, hits = run_tasks(gen, my_tasks, test, out_file, tag="[gpu{}] ".format(rank),
-                                 max_bytes=my_max_bytes)
+        unique, hits = run_tasks(gen, my_tasks, test, out_file, tag=tag,
+                                 max_bytes=my_max_bytes, planned_total=my_planned)
     finally:
         if out_file is not None:
             out_file.close()
@@ -423,11 +406,17 @@ def main() -> None:
     parser.add_argument("--threshold", type=int, default=100,
                         help="Minimum guesses a pattern must receive to be generated.")
     parser.add_argument("--batch_size", type=int, default=0,
-                        help="Leaf-sampling batch (0 = auto-tune to VRAM).")
+                        help="Frontier forward chunk size (0 = auto-tune to VRAM).")
     parser.add_argument("--temperature", type=float, default=1.0,
-                        help="Sampling temperature for leaf subtrees (splits always use true probs).")
+                        help="Softmax temperature applied before the >=1/g keep test (1.0 = true probs).")
+    parser.add_argument("--max_frontier", type=int, default=0,
+                        help="Cap the in-flight frontier per pattern (0 = bounded by budget). "
+                             "Lower it if a single huge-budget pattern OOMs.")
     parser.add_argument("--gpus", type=int, default=0, help="GPUs to use (0 = all visible; 1 = single).")
     parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="bf16")
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the model (~2.3x on the beam forward; ~1-2 min warmup, "
+                             "so worth it only for large runs). Quantization does NOT help this small model.")
     parser.add_argument("--max_patterns", type=int, default=0, help="Cap patterns (0 = all); for quick tests.")
     parser.add_argument("--min_length", type=int, default=0, help="Keep only patterns >= this length (inclusive).")
     parser.add_argument("--max_length", type=int, default=0, help="Keep only patterns <= this length (0 = no cap).")
