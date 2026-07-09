@@ -163,7 +163,41 @@ NUM_SAMPLES=10000000 sh scripts/evaluate_guessing.sh
 
 It generates passwords, deduplicates, and reports coverage at 1e6 / 1e7 / 1e8
 guesses. To track it *during* training (rank-0, small budget), add
-`EVAL_GUESSING=1` (tune with `GUESS_SAMPLES`, `GUESS_BATCH_SIZE`).
+`EVAL_GUESSING=1` (tune with `GUESS_SAMPLES`, `GUESS_BATCH_SIZE`). This is
+**unconditional** sampling (the model chooses the pattern too).
+
+### D&C-GEN: pattern-conditioned generation (attack-scale inference)
+
+`pagpass_training/generate.py` (via `scripts/generate.sh`) is the paper's
+high-yield inference method. Instead of free-sampling, it gives each char-class
+pattern (`L6 N2` …) a slice of the guess budget proportional to its real-world
+frequency (`patterns.txt`), then *divides and conquers* within each pattern:
+query the model for the next character (masked to the pattern's class at that
+position), split the budget across candidates by probability, and recurse —
+free-sampling only once a subtree's budget drops below `BATCH_SIZE`.
+
+```bash
+# Measure hit rate on the held-out set:
+MODEL_DIR=./model/best-step PATTERN_PATH=./patterns.txt \
+EVAL_VAL_BIN=./dataset/hashmob-cleaned-Train.val.bin \
+NUM_GUESSES=100000000 sh scripts/generate.sh
+
+# Or dump a guess list:
+MODEL_DIR=./model/best-step NUM_GUESSES=100000000 OUTPUT=./guesses sh scripts/generate.sh
+```
+
+Fans out across all visible GPUs; leaf-sampling batch auto-tunes to VRAM. Because
+a password's pattern is a deterministic function of the password, different
+patterns never collide, so unique-guess counting is exact and hit-rate tracking
+is memory-light.
+
+**When it helps.** D&C-GEN pays off at *large* budgets (1e8–1e10): there the
+pattern threshold (`THRESHOLD`, default 100 guesses) drops almost none of the
+pattern mass, and — unlike unconditional sampling, which wastes an exploding
+fraction of a big budget re-drawing likely passwords — it yields ~N *unique*
+guesses by construction. At small budgets (≤1e6) on a deduplicated corpus,
+unconditional sampling barely duplicates and covers the pattern tail for free, so
+the two are within noise; prefer plain `evaluate_guessing.sh` there.
 
 ### Password strength meter (`tools/`)
 
