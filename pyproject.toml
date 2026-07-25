@@ -16,7 +16,7 @@ pagpass-train = "pagpass_training.cli:main"
 pagpass-vocab = "pagpass_training.vocab:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
