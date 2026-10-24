@@ -7,7 +7,7 @@ requires-python = ">=3.10,<3.15"
 dependencies = [
     "numpy>=2.0,<3",
     "safetensors>=0.6,<1",
-    "torch>=2.8,<3",
+    "torch>=2.13.0,<3",
     "transformers>=5.0,<6",
 ]
 
